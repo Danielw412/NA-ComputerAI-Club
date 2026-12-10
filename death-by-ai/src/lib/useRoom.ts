@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import type { HostMessage, PlayerMessage, RoomView, ServerMessage } from '../../shared/protocol.ts'
+import type { ArtView, HostMessage, PlayerMessage, RoomView, ServerMessage } from '../../shared/protocol.ts'
 import type { SocketTarget } from './api.ts'
+import { rasterize } from './rasterize.ts'
 
 export type ConnectionStatus = 'connecting' | 'open' | 'reconnecting'
 export type Ended = 'kicked' | 'closed' | 'expired'
@@ -11,6 +12,8 @@ export interface RoomConnection {
   ended: Ended | null
   /** Best estimate of serverNow − Date.now(), so countdowns match the server clock. */
   clockOffset: number
+  /** Drawings by player id, for the current round only. */
+  arts: Record<string, ArtView>
   /** False when the message could not be sent (socket not open). */
   send: (message: HostMessage | PlayerMessage) => boolean
 }
@@ -18,6 +21,27 @@ export interface RoomConnection {
 const PING_EVERY_MS = 15_000
 /** No pong within this long means the socket is dead even if it looks open. */
 const PONG_DEADLINE_MS = 4_000
+
+type Arts = Record<string, ArtView>
+
+const isArt = (message: ServerMessage) => message.t === 'art' || message.t === 'artStep'
+
+/** Drawings follow the round: a new round id (or no round) drops them. */
+function applyArt(arts: Arts, message: ServerMessage): Arts {
+  if (message.t === 'state') {
+    const roundId = message.state.round?.id
+    const keep = Object.entries(arts).filter(([, art]) => art.roundId === roundId)
+    return keep.length === Object.keys(arts).length ? arts : Object.fromEntries(keep)
+  }
+  if (message.t === 'art') return { ...arts, [message.art.id]: message.art }
+  if (message.t === 'artStep') {
+    const art = arts[message.id]
+    if (!art || art.roundId !== message.roundId) return arts
+    if (art.steps.some((s) => s.n === message.step.n)) return arts
+    return { ...arts, [art.id]: { ...art, steps: [...art.steps, message.step] } }
+  }
+  return arts
+}
 
 function apply(room: RoomView | null, message: ServerMessage): RoomView | null {
   if (message.t === 'state') return message.state
@@ -44,6 +68,7 @@ export function useRoom(target: SocketTarget | null): RoomConnection {
   const [status, setStatus] = useState<ConnectionStatus>('connecting')
   const [ended, setEnded] = useState<Ended | null>(null)
   const [clockOffset, setClockOffset] = useState(0)
+  const [arts, setArts] = useState<Arts>({})
   const socketRef = useRef<WebSocket | null>(null)
   const readyRef = useRef(false)
 
@@ -67,6 +92,7 @@ export function useRoom(target: SocketTarget | null): RoomConnection {
       const batch = queue
       queue = []
       setRoom((current) => batch.reduce(apply, current))
+      if (batch.some((m) => m.t === 'state' || isArt(m))) setArts((current) => batch.reduce(applyArt, current))
     }
 
     const scheduleDrain = () => {
@@ -113,14 +139,26 @@ export function useRoom(target: SocketTarget | null): RoomConnection {
           setEnded(message.reason)
           return
         }
+        if (message.t === 'render') {
+          // Answered at once, even in a hidden tab: this is how the artist looks at its own drawing.
+          const { req, svg } = message
+          void rasterize(svg).then((image) => {
+            if (current.readyState !== WebSocket.OPEN) return
+            const reply: HostMessage = image
+              ? { t: 'rendered', req, image }
+              : { t: 'rendered', req, image: null, error: 'The SVG did not parse, so nothing showed up. Check the last fragment you added for a mistake.' }
+            current.send(JSON.stringify(reply))
+          })
+          return
+        }
         if (message.t === 'state') {
           const sample = message.state.serverNow - Date.now()
           if (sample > bestOffset) {
             bestOffset = sample
             setClockOffset(sample)
           }
-          // A snapshot supersedes everything queued before it.
-          queue = []
+          // A snapshot supersedes everything queued before it, except drawings, which it doesn't carry.
+          queue = queue.filter(isArt)
           if (socketRef.current === current && !readyRef.current) {
             readyRef.current = true
             setStatus('open')
@@ -183,6 +221,7 @@ export function useRoom(target: SocketTarget | null): RoomConnection {
       }
       socket?.close()
       setRoom(null)
+      setArts({})
     }
   }, [url, credential])
 
@@ -193,5 +232,5 @@ export function useRoom(target: SocketTarget | null): RoomConnection {
     return true
   }, [])
 
-  return { room, status, ended, clockOffset, send }
+  return { room, status, ended, clockOffset, arts, send }
 }

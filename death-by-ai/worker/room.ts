@@ -9,6 +9,10 @@
  */
 import { DurableObject } from 'cloudflare:workers'
 import type {
+  ArtMode,
+  ArtModel,
+  ArtStep,
+  ArtView,
   DecisionView,
   Effort,
   Fate,
@@ -23,7 +27,9 @@ import type {
   Settings,
   Stage,
 } from '../shared/protocol.ts'
-import { cleanText, LIMITS, normalizePicks, pointsFor, stepKey } from '../shared/protocol.ts'
+import { ART_MODELS, cleanText, DEFAULT_ART_MODEL, LIMITS, normalizePicks, pointsFor, stepKey } from '../shared/protocol.ts'
+import { artistConfig, drawDeath } from './ai/artist.ts'
+import type { LookResult } from './ai/artist.ts'
 import { callTimeoutMs, combine, decisionWeights, describeModels, judge, narrate, noPlanOutcome } from './ai/index.ts'
 import { keepEnds } from './ai/prompts.ts'
 import type { Decision, NarrationEvent, PlanInput } from './ai/types.ts'
@@ -96,7 +102,25 @@ const MESSAGE_LIMIT = 8_192
 const SUBPROTOCOL = 'exit-code'
 /** The ceiling for AI_CONCURRENCY. The real limit is usually the Claude API's rate limit for your account tier. */
 const MAX_LANES = 20
-const DEFAULT_SETTINGS: Settings = { rounds: 3, seconds: 60, effort: 'high', threshold: 50, decisionModel: true, scenarios: [] }
+const DEFAULT_SETTINGS: Settings = {
+  rounds: 3,
+  seconds: 60,
+  effort: 'high',
+  threshold: 50,
+  decisionModel: true,
+  luck: false,
+  art: 'featured',
+  artModel: DEFAULT_ART_MODEL,
+  scenarios: [],
+}
+/** A host's answer to a render request carries a JPEG, so host messages may be this large. */
+const HOST_MESSAGE_LIMIT = 2_000_000
+const RENDER_TIMEOUT_MS = 15_000
+/** Each drawing is stored under its own key, outside the room value, so drawings can't push it past the 2 MB limit. */
+const ART_KEY = 'art:'
+/** Drawings per alarm run. The artist caps itself at 20 API calls, so two stay inside the 50-request allowance. */
+const ART_PER_RUN = 2
+const ART_TIMEOUT_MS = 5 * 60_000
 const HOST_TAG = 'host'
 const playerTag = (id: string) => `p:${id}`
 
@@ -137,6 +161,7 @@ function emptyOutcome(playerId: string, plan: string): OutcomeView {
     narratorDecision: null,
     judgeDecision: null,
     chance: null,
+    roll: null,
     points: null,
     narrator: '',
     judge: '',
@@ -154,8 +179,18 @@ function masked(outcome: OutcomeView): OutcomeView {
     verdictReason: '',
     narratorDecision: null,
     chance: null,
+    roll: null,
     points: null,
   }
+}
+
+function randomUnit(): number {
+  return crypto.getRandomValues(new Uint32Array(1))[0] / 2 ** 32
+}
+
+/** The round's "Death of the Round": the cleverest death, then the least likely to survive, then the earliest revealed. */
+function featuredDeath(deaths: OutcomeView[]): OutcomeView {
+  return deaths.reduce((best, o) => ((o.cleverness ?? 1) > (best.cleverness ?? 1) || ((o.cleverness ?? 1) === (best.cleverness ?? 1) && (o.chance ?? 1) < (best.chance ?? 1)) ? o : best))
 }
 
 function decisionView(decision: Decision): DecisionView {
@@ -179,6 +214,14 @@ export class GameRoom extends DurableObject<Env> {
   /** Writing can't end early before this time, so a dropped phone can reconnect. */
   private graceUntil = 0
   private graceTimer: ReturnType<typeof setTimeout> | null = null
+  /** The current round's drawings, by player id. Each is also stored under `art:<id>`. */
+  private arts = new Map<string, ArtView>()
+  private drawing: Promise<void> | null = null
+  private drawingAbort: AbortController | null = null
+  /** In-flight drawings per player, so a kick can stop one. */
+  private artJobs = new Map<string, AbortController>()
+  /** Render requests waiting for a host screen's answer, by request id. */
+  private renders = new Map<string, { finish: (result: LookResult) => void; waiting: number }>()
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env)
@@ -187,6 +230,7 @@ export class GameRoom extends DurableObject<Env> {
       this.state = (await ctx.storage.get<RoomState>(STATE_KEY)) ?? null
       // Rooms saved before a settings field existed get its default.
       if (this.state) this.state.settings = { ...DEFAULT_SETTINGS, ...this.state.settings }
+      for (const art of (await ctx.storage.list<ArtView>({ prefix: ART_KEY })).values()) this.arts.set(art.id, art)
     })
   }
 
@@ -279,6 +323,7 @@ export class GameRoom extends DurableObject<Env> {
     this.ctx.acceptWebSocket(server, isHost ? [HOST_TAG] : [playerTag(player!.id)])
     server.serializeAttachment(attachment)
     this.send(server, { t: 'state', state: this.view(attachment) })
+    for (const art of this.arts.values()) if (this.artVisible(attachment, art)) this.send(server, { t: 'art', art })
     if (player) {
       if (!player.seen) {
         player.seen = true
@@ -290,7 +335,9 @@ export class GameRoom extends DurableObject<Env> {
   }
 
   async webSocketMessage(ws: WebSocket, raw: string | ArrayBuffer): Promise<void> {
-    if (!this.live() || typeof raw !== 'string' || raw.length > MESSAGE_LIMIT) return
+    if (!this.live() || typeof raw !== 'string' || raw.length > HOST_MESSAGE_LIMIT) return
+    const attachment = ws.deserializeAttachment() as Attachment | null
+    if (attachment?.role !== 'host' && raw.length > MESSAGE_LIMIT) return
     let message: unknown
     try {
       message = JSON.parse(raw)
@@ -298,7 +345,6 @@ export class GameRoom extends DurableObject<Env> {
       return
     }
     if (!message || typeof message !== 'object') return
-    const attachment = ws.deserializeAttachment() as Attachment | null
     if (attachment?.role === 'host') {
       if (!this.hostValid(ws, attachment)) return
       await this.onHost(message as HostMessage)
@@ -339,6 +385,8 @@ export class GameRoom extends DurableObject<Env> {
       await this.endWriting()
     } else if (s.phase === 'judging') {
       await this.runJudging()
+    } else if (this.artPending()) {
+      await this.runArt()
     }
     // Every phase needs some alarm (deadline, judging, or idle cleanup).
     if (this.state && !this.judging && (await this.ctx.storage.getAlarm()) === null) await this.save()
@@ -352,7 +400,10 @@ export class GameRoom extends DurableObject<Env> {
     switch (message.t) {
       case 'settings': {
         if (s.phase !== 'lobby') return
-        const { rounds, seconds, effort, scenarios, threshold } = message.settings ?? {}
+        const { rounds, seconds, effort, scenarios, threshold, luck, art, artModel } = message.settings ?? {}
+        if (typeof luck === 'boolean') s.settings.luck = luck
+        if ((LIMITS.artModes as readonly string[]).includes(art as string)) s.settings.art = art as ArtMode
+        if (ART_MODELS.some((m) => m.id === artModel)) s.settings.artModel = artModel as ArtModel
         if ((LIMITS.rounds as readonly number[]).includes(rounds as number)) s.settings.rounds = rounds as number
         if ((LIMITS.seconds as readonly number[]).includes(seconds as number)) s.settings.seconds = seconds as number
         if ((LIMITS.thresholds as readonly number[]).includes(threshold as number)) s.settings.threshold = threshold as number
@@ -388,8 +439,21 @@ export class GameRoom extends DurableObject<Env> {
           s.round.verdictShown = true
           await this.save()
           this.broadcastState()
+          const art = this.arts.get(s.round.order[s.round.revealIndex])
+          if (art) this.sendArtToPlayers(art)
         }
         return
+      case 'rendered': {
+        const pending = this.renders.get(String(message.req))
+        if (!pending) return
+        const image = message.image
+        const usable =
+          image && (image.type === 'image/png' || image.type === 'image/jpeg') && typeof image.data === 'string' && /^[A-Za-z0-9+/=]+$/.test(image.data)
+        // The first picture wins. A failure counts only once every screen asked has failed.
+        if (usable) pending.finish({ ok: true, image: { type: image.type, data: image.data } })
+        else if (--pending.waiting <= 0) pending.finish({ ok: false, error: cleanText(message.error, 200) || 'The host screen could not show the drawing.' })
+        return
+      }
       case 'skipReveal':
         if (s.phase === 'reveal' && this.atStep(message.at)) await this.enterScores()
         return
@@ -431,6 +495,7 @@ export class GameRoom extends DurableObject<Env> {
     if (!drawn && swap) return
     const scenario = drawn || FALLBACK_SCENARIO
     this.cancelJudging()
+    await this.clearArt()
     s.usedScenarios = [...s.usedScenarios, scenario].slice(-30)
     s.round = {
       id: randomHex(6),
@@ -606,13 +671,15 @@ export class GameRoom extends DurableObject<Env> {
       // Switched off while this plan was being judged: its call no longer counts.
       const vote = this.state?.settings.decisionModel ? decided : null
       if (!vote) outcome.judgeDecision = null
-      const final = combine(told, vote, decisionWeights(this.env), (this.state?.settings.threshold ?? 50) / 100)
+      const roll = this.state?.settings.luck ? randomUnit() : undefined
+      const final = combine(told, vote, decisionWeights(this.env), (this.state?.settings.threshold ?? 50) / 100, roll)
       outcome.reasoning = clip(told.reasoning, REASONING_CAP)
       outcome.narratorDecision = decisionView(told)
       outcome.narrator = told.model
       outcome.fallback = told.fallback || Boolean(vote?.fallback)
       outcome.story = keepEnds(final.story, STORY_CAP)
       outcome.chance = Math.min(1, Math.max(0, final.chance))
+      outcome.roll = roll ?? null
       this.settle(outcome, final.survived, final.cleverness, clip(final.reason, 200))
     } catch (error) {
       if (!alive()) return
@@ -676,6 +743,7 @@ export class GameRoom extends DurableObject<Env> {
       return
     }
     s.phase = 'reveal'
+    this.queueArt()
     await this.save()
     this.broadcastState()
   }
@@ -697,6 +765,7 @@ export class GameRoom extends DurableObject<Env> {
     s.phase = 'scores'
     await this.save()
     this.broadcastState()
+    for (const art of this.arts.values()) this.sendArtToPlayers(art)
   }
 
   private async next(): Promise<void> {
@@ -736,6 +805,7 @@ export class GameRoom extends DurableObject<Env> {
   private async playAgain(): Promise<void> {
     const s = this.state!
     this.cancelJudging()
+    await this.clearArt()
     for (const player of s.players) {
       player.score = 0
       player.survivals = 0
@@ -754,6 +824,7 @@ export class GameRoom extends DurableObject<Env> {
     if (index === -1) return
     s.players.splice(index, 1)
     this.jobs.get(playerId)?.abort()
+    this.artJobs.get(playerId)?.abort()
     this.dropPending(playerId)
     for (const ws of this.ctx.getWebSockets(playerTag(playerId))) {
       this.send(ws, { t: 'bye', reason: 'kicked' })
@@ -772,6 +843,7 @@ export class GameRoom extends DurableObject<Env> {
       if (!shown && s.phase !== 'scores' && s.phase !== 'final') {
         if (position !== -1) round.order.splice(position, 1)
         delete s.outcomes[playerId]
+        if (this.arts.delete(playerId)) await this.ctx.storage.delete(ART_KEY + playerId)
       }
     }
     await this.save()
@@ -784,6 +856,8 @@ export class GameRoom extends DurableObject<Env> {
   /** Ends the room: tells every client, closes sockets and wipes storage. */
   private async destroy(): Promise<void> {
     this.cancelJudging()
+    this.cancelArt()
+    this.arts.clear()
     for (const ws of this.ctx.getWebSockets()) {
       this.send(ws, { t: 'bye', reason: 'closed' })
       try {
@@ -857,6 +931,8 @@ export class GameRoom extends DurableObject<Env> {
     if (s.phase === 'writing' && s.round?.deadline) return s.round.deadline + GRACE_MS
     // While a judging pass runs it owns the alarm; otherwise start (or resume) one now.
     if (s.phase === 'judging') return this.judging ? null : Date.now()
+    // Drawings still to make: a drawing pass owns the alarm, otherwise start one now.
+    if (this.artPending()) return this.drawing ? null : Date.now()
     return s.touchedAt + IDLE_MS
   }
 
@@ -878,6 +954,184 @@ export class GameRoom extends DurableObject<Env> {
     this.sendTo(outcome.playerId, { t: 'stage', id: outcome.playerId, stage }, true)
   }
 
+  // ---------------------------------------------------------------- artist
+
+  /** Queues the round's drawings when the reveal starts: every death, or only the featured one. */
+  private queueArt(): void {
+    const s = this.state!
+    const round = s.round!
+    if (s.settings.art === 'off') return
+    const deaths = round.order.map((id) => s.outcomes[id]).filter((o): o is OutcomeView => Boolean(o?.plan && o.stage === 'done' && o.survived === false))
+    if (deaths.length === 0) return
+    const featured = featuredDeath(deaths)
+    const model = ART_MODELS.find((m) => m.id === s.settings.artModel)?.label ?? s.settings.artModel
+    for (const outcome of s.settings.art === 'every' ? deaths : [featured]) {
+      const art: ArtView = { id: outcome.playerId, roundId: round.id, status: 'queued', model, featured: outcome === featured, title: '', steps: [] }
+      this.arts.set(art.id, art)
+      this.saveArt(art)
+      this.sendArt(art)
+    }
+  }
+
+  /** Drawings of the current round still to make. One left 'drawing' with no pass running was interrupted and starts over. */
+  private artPending(): boolean {
+    const roundId = this.state?.round?.id
+    for (const art of this.arts.values()) if (art.roundId === roundId && (art.status === 'queued' || art.status === 'drawing')) return true
+    return false
+  }
+
+  private runArt(): Promise<void> {
+    if (this.drawing) return this.drawing
+    const round = this.state?.round
+    if (!round) return Promise.resolve()
+    const controller = new AbortController()
+    this.drawingAbort = controller
+    // Reveal order, so each drawing is most likely ready by the time its player comes up.
+    const batch = [...this.arts.values()]
+      .filter((a) => a.roundId === round.id && (a.status === 'queued' || a.status === 'drawing'))
+      .sort((a, b) => round.order.indexOf(a.id) - round.order.indexOf(b.id))
+      .slice(0, ART_PER_RUN)
+
+    this.drawing = (async () => {
+      await Promise.all(batch.map((art) => this.drawOne(art, round.id, controller.signal)))
+      // More to draw: continue in a fresh alarm, with a fresh outgoing-request allowance.
+      if (!controller.signal.aborted && this.isCurrent(round.id) && this.artPending()) await this.ctx.storage.setAlarm(Date.now() + 250)
+    })().finally(() => {
+      this.drawing = null
+      if (this.drawingAbort === controller) this.drawingAbort = null
+    })
+    return this.drawing
+  }
+
+  private async drawOne(art: ArtView, roundId: string, runSignal: AbortSignal): Promise<void> {
+    const s = this.state!
+    const outcome = s.outcomes[art.id]
+    const player = s.players.find((p) => p.id === art.id)
+    const job = new AbortController()
+    this.artJobs.set(art.id, job)
+    const signal = AbortSignal.any([runSignal, job.signal, AbortSignal.timeout(ART_TIMEOUT_MS)])
+    // Steps only count while this exact drawing is still the live one.
+    const alive = () => !runSignal.aborted && !job.signal.aborted && this.isCurrent(roundId) && this.arts.get(art.id) === art
+
+    art.status = 'drawing'
+    art.steps = []
+    art.title = ''
+    this.saveArt(art)
+    this.sendArt(art)
+    try {
+      if (!outcome || !player || !s.round) throw new Error('The player or their outcome is gone.')
+      const result = await drawDeath({
+        ...artistConfig(this.env),
+        model: s.settings.artModel,
+        input: { scenario: s.round.scenario, playerName: player.name, plan: outcome.plan, story: outcome.story },
+        look: (svg) => this.requestRender(svg, signal),
+        onStep: (step) => {
+          if (!alive()) return
+          art.steps.push(step)
+          this.saveArt(art)
+          this.sendArtStep(art, step)
+        },
+        signal,
+      })
+      if (!alive()) return
+      art.title = clip(result.title, 80)
+      art.status = 'done'
+    } catch (error) {
+      if (!alive()) return
+      console.error('drawing failed', error)
+      art.status = 'failed'
+    } finally {
+      if (this.artJobs.get(art.id) === job) this.artJobs.delete(art.id)
+    }
+    this.saveArt(art)
+    this.sendArt(art)
+  }
+
+  /**
+   * Asks the host screens to rasterize the SVG, so the artist can look at its own drawing. Every open
+   * host socket is asked, because one may be a stale tab or a socket that is already going away.
+   */
+  private requestRender(svg: string, signal: AbortSignal): Promise<LookResult> {
+    const hosts = this.hostSockets().filter((ws) => ws.readyState === WebSocket.READY_STATE_OPEN)
+    if (hosts.length === 0) return Promise.resolve({ ok: false, error: 'No host screen is connected, so the canvas could not be shown. Continue from your SVG.' })
+    const req = randomHex(6)
+    return new Promise((resolve) => {
+      const finish = (result: LookResult) => {
+        clearTimeout(timer)
+        signal.removeEventListener('abort', onAbort)
+        this.renders.delete(req)
+        resolve(result)
+      }
+      const onAbort = () => finish({ ok: false, error: 'The drawing was cancelled.' })
+      const timer = setTimeout(() => finish({ ok: false, error: 'The host screen did not answer in time.' }), RENDER_TIMEOUT_MS)
+      if (signal.aborted) return onAbort()
+      signal.addEventListener('abort', onAbort, { once: true })
+      this.renders.set(req, { finish, waiting: hosts.length })
+      const data = JSON.stringify({ t: 'render', req, svg } satisfies ServerMessage)
+      for (const ws of hosts) this.sendRaw(ws, data)
+    })
+  }
+
+  private cancelArt(): void {
+    this.drawingAbort?.abort()
+    this.drawingAbort = null
+    for (const job of this.artJobs.values()) job.abort()
+    this.artJobs.clear()
+  }
+
+  private async clearArt(): Promise<void> {
+    this.cancelArt()
+    const keys = [...this.arts.keys()].map((id) => ART_KEY + id)
+    this.arts.clear()
+    if (keys.length > 0) await this.ctx.storage.delete(keys)
+  }
+
+  private saveArt(art: ArtView): void {
+    void this.ctx.storage.put(ART_KEY + art.id, art).catch((error: unknown) => console.error('saving a drawing failed', error))
+  }
+
+  /** Hosts see every drawing. A player sees their own once its verdict is shown, and the featured one at the scores. */
+  private artVisible(attachment: Attachment, art: ArtView): boolean {
+    if (attachment.role === 'host') return true
+    const s = this.state
+    if (!s?.round || art.roundId !== s.round.id) return false
+    const { ended, revealed } = this.revealed()
+    return (art.featured && ended) || (art.id === attachment.playerId && (ended || revealed.has(art.id)))
+  }
+
+  /** Sends to every socket allowed to see the drawing. */
+  private broadcastArt(art: ArtView, message: ServerMessage, playersOnly = false): void {
+    const data = JSON.stringify(message)
+    const hosts = playersOnly ? [] : this.hostSockets()
+    for (const ws of hosts) this.sendRaw(ws, data)
+    if (this.state?.round?.id !== art.roundId) return
+    for (const ws of this.ctx.getWebSockets()) {
+      const attachment = ws.deserializeAttachment() as Attachment | null
+      if (attachment?.role === 'player' && this.artVisible(attachment, art)) this.sendRaw(ws, data)
+    }
+  }
+
+  private sendArt(art: ArtView): void {
+    this.broadcastArt(art, { t: 'art', art })
+  }
+
+  private sendArtStep(art: ArtView, step: ArtStep): void {
+    this.broadcastArt(art, { t: 'artStep', id: art.id, roundId: art.roundId, step })
+  }
+
+  /** A drawing just became visible to some players (a verdict shown, the scores): send it whole. */
+  private sendArtToPlayers(art: ArtView): void {
+    this.broadcastArt(art, { t: 'art', art }, true)
+  }
+
+  private sendRaw(ws: WebSocket, data: string): void {
+    try {
+      ws.send(data)
+    } catch {
+      // Socket went away.
+    }
+  }
+
   // ---------------------------------------------------------------- output
 
   private view(attachment: Attachment): RoomView {
@@ -896,11 +1150,7 @@ export class GameRoom extends DurableObject<Env> {
     let outcomes: Record<string, OutcomeView> = s.outcomes
     if (attachment.role === 'player') {
       outcomes = {}
-      // A verdict unlocks when the projector shows it, not when its turn starts. If the host skipped
-      // to the scores, the players never shown on the big screen stay private to themselves.
-      const ended = s.phase === 'scores' || s.phase === 'final'
-      const shown = round && (s.phase === 'reveal' || ended) ? round.revealIndex + (round.verdictShown ? 1 : 0) : 0
-      const revealed = new Set(round ? round.order.slice(0, shown) : [])
+      const { ended, revealed } = this.revealed()
       for (const [id, outcome] of Object.entries(s.outcomes)) {
         if (revealed.has(id) || (ended && id === attachment.playerId)) outcomes[id] = outcome
         else if (id === attachment.playerId) outcomes[id] = masked(outcome)
@@ -930,6 +1180,18 @@ export class GameRoom extends DurableObject<Env> {
       yourPlan: (attachment.playerId && round?.plans[attachment.playerId]) || null,
       serverNow: Date.now(),
     }
+  }
+
+  /**
+   * A verdict unlocks when the projector shows it, not when its turn starts. If the host skipped
+   * to the scores, the players never shown on the big screen stay private to themselves.
+   */
+  private revealed(): { ended: boolean; revealed: Set<string> } {
+    const s = this.state!
+    const round = s.round
+    const ended = s.phase === 'scores' || s.phase === 'final'
+    const shown = round && (s.phase === 'reveal' || ended) ? round.revealIndex + (round.verdictShown ? 1 : 0) : 0
+    return { ended, revealed: new Set(round ? round.order.slice(0, shown) : []) }
   }
 
   private send(ws: WebSocket, message: ServerMessage): void {

@@ -5,6 +5,9 @@ HOST_PASSWORD=change-me
 # Clef runs on your Cloudflare account through the AI binding (no key needed).
 NARRATOR_API_KEY=
 
+# Optional: how much of Clef's distance from 50% is kept, 0 to 1 (default 0.6).
+# JUDGE_SPREAD=0.6
+
 # Or play offline with the built-in mock models (use `npm run dev:offline`):
 # NARRATOR_PROVIDER=mock
 # JUDGE_PROVIDER=mock

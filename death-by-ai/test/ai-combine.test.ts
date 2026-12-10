@@ -143,3 +143,35 @@ test('combine: with the decision model off the LLM decides alone, and the surviv
   const lenient = combine(narration(0.35, 3), judgement(0.3, 3), { narrator: 0.8, judge: 0.2 }, 0.3)
   assert.equal(lenient.survived, true, '34% clears a 30% line')
 })
+
+test('combine: a luck roll survives when roll < chance, and the stored chance is the plain weighted value', () => {
+  const n = narration(0.45, 3)
+  const j = judgement(0.45, 3)
+  const lived = combine(n, j, DEFAULT, 0.5, 0.44)
+  assert.equal(lived.survived, true)
+  assert.equal(lived.chance, 0.45, 'not clamped up to the survive line')
+  assert.equal(lived.story, 'Sam survives.')
+  const died = combine(n, j, DEFAULT, 0.5, 0.45)
+  assert.equal(died.survived, false, 'roll equal to the chance dies')
+  assert.equal(died.chance, 0.45)
+  assert.equal(died.story, 'Sam dies.')
+  const high = combine(narration(0.9, 3), judgement(0.9, 3), DEFAULT, 0.5, 0.95)
+  assert.equal(high.survived, false, 'a strong plan can still roll badly')
+  assert.equal(high.chance, 0.9, 'not clamped down to the line')
+  assert.equal(combine(n, j, DEFAULT, 0.7, 0.1).survived, true, 'the threshold is ignored while rolling')
+  assert.equal(combine(narration(0, 3), judgement(0, 3), DEFAULT, 0.5, 0).survived, false, 'a zero chance never survives')
+  assert.equal(combine(narration(1, 3), judgement(1, 3), DEFAULT, 0.5, 0.999999).survived, true, 'a certain plan always survives')
+  const alone = combine(narration(0.3, 3), null, DEFAULT, 0.5, 0.2)
+  assert.equal(alone.survived, true, 'works with the decision model off')
+  assert.equal(alone.chance, 0.3)
+})
+
+test('combine: an unusable roll behaves as no roll', () => {
+  const n = narration(0.45, 3)
+  const j = judgement(0.45, 3)
+  const plain = combine(n, j, DEFAULT)
+  for (const roll of [undefined, Number.NaN, Number.POSITIVE_INFINITY, -0.1, 1, 2]) {
+    assert.deepEqual(combine(n, j, DEFAULT, 0.5, roll), plain, String(roll))
+  }
+  assert.equal(plain.survived, false)
+})

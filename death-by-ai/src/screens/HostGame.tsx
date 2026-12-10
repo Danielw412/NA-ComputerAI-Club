@@ -1,5 +1,6 @@
 import { type CSSProperties, useEffect, useMemo, useRef, useState } from 'react'
-import { type Effort, formatCode, type HostSession, LIMITS, normalizePicks, type RoomView, stepKey } from '../../shared/protocol.ts'
+import { ART_MODELS, type ArtMode, type ArtView, type Effort, formatCode, type HostSession, LIMITS, normalizePicks, type RoomView, stepKey } from '../../shared/protocol.ts'
+import { ArtPanel } from '../components/ArtPanel.tsx'
 import { ScenarioPicker } from '../components/ScenarioPicker.tsx'
 import { rankPlayers, Standings } from '../components/Standings.tsx'
 import {
@@ -77,8 +78,8 @@ export function HostGame({ code }: { code: string }) {
       )}
       {room.phase === 'writing' && <Writing key={key} room={room} connection={connection} />}
       {room.phase === 'judging' && <Judging key={key} room={room} send={connection.send} />}
-      {room.phase === 'reveal' && <Reveal key={key} room={room} send={connection.send} />}
-      {room.phase === 'scores' && <Scores key={key} room={room} send={connection.send} />}
+      {room.phase === 'reveal' && <Reveal key={key} room={room} send={connection.send} arts={connection.arts} />}
+      {room.phase === 'scores' && <Scores key={key} room={room} send={connection.send} arts={connection.arts} />}
       {room.phase === 'final' && <Final key={key} room={room} send={connection.send} />}
     </main>
   )
@@ -152,6 +153,8 @@ function useAdvanceKey(action: (() => void) | null) {
 
 const EFFORT_LABELS: Record<Effort, string> = { high: 'High', xhigh: 'Extra high' }
 
+const ART_LABELS: Record<ArtMode, string> = { off: 'Off', featured: 'Death of the Round', every: 'Every death' }
+
 const sameList = (a: readonly string[], b: readonly string[]) => a.length === b.length && a.every((x, i) => x === b[i])
 
 function Lobby({ room, send, session, online }: { room: RoomView; send: Send; session: HostSession; online: boolean }) {
@@ -222,6 +225,29 @@ function Lobby({ room, send, session, online }: { room: RoomView; send: Send; se
               format={(value) => (value === 'on' ? 'On' : 'Off')}
               onChange={(value) => send({ t: 'decisionModel', on: value === 'on' })}
             />
+            <Choice
+              label="Survive by luck roll"
+              options={['on', 'off'] as const}
+              value={room.settings.luck ? 'on' : 'off'}
+              format={(value) => (value === 'on' ? 'On' : 'Off')}
+              onChange={(value) => send({ t: 'settings', settings: { luck: value === 'on' } })}
+            />
+            <Choice
+              label="Artist"
+              options={LIMITS.artModes}
+              value={room.settings.art}
+              format={(mode) => ART_LABELS[mode]}
+              onChange={(art) => send({ t: 'settings', settings: { art } })}
+            />
+            {room.settings.art !== 'off' && (
+              <Choice
+                label="Artist model"
+                options={ART_MODELS.map((m) => m.id)}
+                value={room.settings.artModel}
+                format={(id) => ART_MODELS.find((m) => m.id === id)?.label ?? id}
+                onChange={(artModel) => send({ t: 'settings', settings: { artModel } })}
+              />
+            )}
             {room.models.efforts.length > 1 && (
               <Choice
                 label="Thinking"
@@ -291,6 +317,7 @@ function Lobby({ room, send, session, online }: { room: RoomView; send: Send; se
           {room.settings.decisionModel
             ? `Decided by the ${ROLE.narrator} (${Math.round(room.models.weights.narrator * 100)}%) and the ${ROLE.judge} (${Math.round(room.models.weights.judge * 100)}%).`
             : `Decided by the ${ROLE.narrator} alone. The ${ROLE.judge} is off.`}
+          {room.settings.luck && ' The chance sets the odds of a dice roll.'}
         </p>
         <div className="host-foot-end">
           {confirmEnd ? (
@@ -437,7 +464,7 @@ function Judging({ room, send }: { room: RoomView; send: Send }) {
 
 const MS_PER_WORD = 65
 
-function Reveal({ room, send }: { room: RoomView; send: Send }) {
+function Reveal({ room, send, arts }: { room: RoomView; send: Send; arts: Record<string, ArtView> }) {
   const round = room.round!
   const id = round.order[round.revealIndex]
   const outcome = room.outcomes[id]
@@ -463,10 +490,12 @@ function Reveal({ room, send }: { room: RoomView; send: Send }) {
   useAdvanceKey(advance)
 
   if (!outcome) return null
+  // In 'every' mode a death is drawn; it appears once the verdict is out.
+  const art = room.settings.art === 'every' && showVerdict && outcome.survived === false ? arts[id] : undefined
 
   return (
     <>
-      <section key={id} className="host-main">
+      <section key={id} className={`host-main${art ? ' host-main-art' : ''}`}>
         <div className="stack" style={{ gap: 'clamp(16px, 2vw, 32px)' }}>
           <div className="row enter" style={{ alignItems: 'baseline' }}>
             <h1 className="display host-title">{player?.name ?? 'Player'}</h1>
@@ -483,10 +512,16 @@ function Reveal({ room, send }: { room: RoomView; send: Send }) {
             </div>
           )}
         </div>
-        <aside className="host-aside enter enter-late">
-          <p className="small quiet">How the {ROLE.narrator} reasoned</p>
-          <Trace text={outcome.reasoning} live={false} className="reveal-trace trace-fade" />
-        </aside>
+        {art ? (
+          <aside className="host-aside enter">
+            <ArtPanel key={`${art.roundId}:${art.id}`} art={art} stacked />
+          </aside>
+        ) : (
+          <aside className="host-aside enter enter-late">
+            <p className="small quiet">How the {ROLE.narrator} reasoned</p>
+            <Trace text={outcome.reasoning} live={false} className="reveal-trace trace-fade" />
+          </aside>
+        )}
       </section>
       <footer className="host-foot">
         {last ? (
@@ -506,24 +541,36 @@ function Reveal({ room, send }: { room: RoomView; send: Send }) {
 
 // ------------------------------------------------------------------ scores
 
-function Scores({ room, send }: { room: RoomView; send: Send }) {
+function Scores({ room, send, arts }: { room: RoomView; send: Send; arts: Record<string, ArtView> }) {
   const round = room.round!
   const ranked = useMemo(() => rankPlayers(room.players, room.outcomes), [room.players, room.outcomes])
   const last = round.number >= room.settings.rounds
   const survivors = Object.values(room.outcomes).filter((o) => o.survived).length
   const next = () => send({ t: 'next', at: stepKey(room.phase, round) })
   useAdvanceKey(next)
+  const featured = Object.values(arts).find((a) => a.featured && a.roundId === round.id)
+  const victim = featured ? room.players.find((p) => p.id === featured.id)?.name : undefined
 
   return (
     <>
-      <section className="stack">
+      <section className={featured ? 'scores-art' : 'stack'}>
+        <div className="stack">
         <div className="row enter" style={{ alignItems: 'end' }}>
           <h1 className="display host-title">{last ? 'Final round done.' : `After round ${round.number}`}</h1>
           <p className="host-text quiet">
             {survivors} of {Object.keys(room.outcomes).length} survived
           </p>
         </div>
-        <Standings ranked={ranked} limit={10} className="standings-capped" />
+        <Standings ranked={ranked} limit={featured ? 6 : 10} className="standings-capped" />
+        </div>
+        {featured && (
+          <div className="stack enter enter-late">
+            <h2 className="display title-m">
+              Death of the Round{victim ? <span className="quiet">: {victim}</span> : null}
+            </h2>
+            <ArtPanel key={`${featured.roundId}:${featured.id}`} art={featured} stacked />
+          </div>
+        )}
       </section>
       <footer className="host-foot">
         <span />

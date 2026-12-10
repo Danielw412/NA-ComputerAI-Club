@@ -15,6 +15,9 @@ export interface Env extends AiEnv {
   AI_CONCURRENCY?: string
   /** Max plans started per alarm run, to stay inside the per-run outgoing request limit. */
   AI_PLANS_PER_RUN?: string
+  /** Optional secret. Claude API key for the artist agent; defaults to the narrator's (or judge's) Claude key. */
+  ART_API_KEY?: string
+  ART_BASE_URL?: string
 }
 
 export function intVar(value: string | undefined, fallback: number, min: number, max: number): number {

@@ -99,8 +99,9 @@ test('clef: the model id picks the selector (clef-flash, clef-omni)', async () =
 
 test('clef: chance is the noul, cleverness the score, and both reasons are returned', async () => {
   const lean = await judge(env(fakeAi(() => answers(0.87, 3.4, { survived: 'resourceful', died: 'hopeless' }))), INPUT)
+  assert.ok(Math.abs(lean.chance - 0.722) < 1e-9, 'rescaled by the default spread of 0.6')
   assert.deepEqual(lean, {
-    chance: 0.87,
+    chance: lean.chance,
     cleverness: 4,
     reasons: { survived: 'They made smart use of what was around them.', died: 'The plan could never have worked against this danger.' },
     model: 'Clef',
@@ -108,10 +109,33 @@ test('clef: chance is the noul, cleverness the score, and both reasons are retur
   })
 
   const doubt = await judge(env(fakeAi(() => answers(0.1, 0.4, { survived: 'lucky', died: 'too_slow' }))), INPUT)
-  assert.equal(doubt.chance, 0.1)
+  assert.ok(Math.abs(doubt.chance - 0.26) < 1e-9)
   assert.equal(doubt.cleverness, 1)
   assert.equal(doubt.reasons.survived, 'Luck was on their side this time.', 'the survival reason is kept even when Clef leans towards death')
   assert.equal(doubt.reasons.died, 'They ran out of time before the plan worked.')
+})
+
+test('clef: JUDGE_SPREAD rescales the real Clef answer only, clamped to 0-1', async () => {
+  const chanceWith = async (JUDGE_SPREAD?: string) => (await judge(env(fakeAi(() => answers(0.9, 3)), { JUDGE_SPREAD }), INPUT)).chance
+  assert.ok(Math.abs((await chanceWith('0.5')) - 0.7) < 1e-9)
+  assert.equal(await chanceWith('1'), 0.9, 'a spread of 1 keeps Clef as it answered')
+  assert.equal(await chanceWith('0'), 0.5, 'a spread of 0 makes Clef undecided')
+  assert.equal(await chanceWith('3'), 0.9, 'clamped to 1')
+  assert.equal(await chanceWith('-2'), 0.5, 'clamped to 0')
+  assert.ok(Math.abs((await chanceWith('nope')) - 0.74) < 1e-9, 'unparseable falls back to 0.6')
+  assert.ok(Math.abs((await chanceWith(undefined)) - 0.74) < 1e-9, 'unset is 0.6')
+  assert.ok(Math.abs(parseClef(answers(0.9, 3)).chance - 0.9) < 1e-9, 'parseClef itself stays raw')
+  const stand = await judge({ JUDGE_PROVIDER: 'clef', JUDGE_SPREAD: '0' } as AiEnv, INPUT)
+  assert.equal(stand.fallback, true)
+  assert.notEqual(stand.chance, 0.5, 'the heuristic stand-in is not rescaled')
+})
+
+test('clef: the prompts reward funny, creative plans without anchoring a typical chance', () => {
+  const q = CLEF_QUESTIONS.survived.instructions
+  assert.match(q, /funny, creative or inventive/)
+  assert.match(q, /committed absurdity can survive/)
+  assert.match(q, /Lazy plans/)
+  assert.doesNotMatch(q, /\d\d\s*[–-]\s*\d\d\s*%/)
 })
 
 test('clef: score and noul edges', () => {
@@ -141,10 +165,10 @@ test('clef: every reason is short and school-safe', () => {
 
 test('clef: accepts the answers wrapped under result, or as a JSON string', async () => {
   const wrapped = await judge(env(fakeAi(() => ({ result: answers(0.8, 2) }))), INPUT)
-  assert.equal(wrapped.chance, 0.8)
+  assert.ok(Math.abs(wrapped.chance - 0.68) < 1e-9)
   assert.equal(wrapped.fallback, false)
   const text = await judge(env(fakeAi(() => JSON.stringify(answers(0.3, 2)))), INPUT)
-  assert.equal(text.chance, 0.3)
+  assert.ok(Math.abs(text.chance - 0.38) < 1e-9)
   assert.equal(text.fallback, false)
 })
 

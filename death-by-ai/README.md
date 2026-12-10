@@ -33,7 +33,8 @@ The project folder is `death-by-ai`. It runs entirely on Cloudflare Workers.
      player's phone the moment it's ready, for example "Decision Model 18%".
 4. The game weighs the two chances. Reaching the survive line (50% unless the
    host changes it) is a survival, and the matching ending becomes the story.
-   Cleverness is weighed the same way.
+   Cleverness is weighed the same way. With **Luck** on, the chance is the odds
+   of a roll instead (see below).
 5. The host reveals the players one at a time. The story types out, the verdict
    wipes across the screen, and a line shows each model's call, for example
    "LLM 72% · Decision Model 18% · 61% overall".
@@ -41,12 +42,83 @@ The project folder is `death-by-ai`. It runs entirely on Cloudflare Workers.
 The screens call the two models **LLM** and **Decision Model**, whichever
 providers are configured.
 
+This is a party game, so both models are told that funny, creative or inventive
+plans should get a noticeably higher chance than a dull plan with the same
+real-world odds, and that committed absurdity can survive. Lazy plans ("run",
+"idk", one or two words) still get low chances.
+
 **Host controls for the decision:**
 - **Survive at** (lobby): the combined chance a player needs, 30% to 70%.
+- **Luck** (lobby, off by default): with it on there is no survive line. The
+  room rolls a number for every plan, and the player survives when the roll
+  comes in under the combined chance, so a 45% plan survives 45% of the time
+  and a 90% plan can still die. The chance on screen is the plain weighted
+  chance, whichever side the roll fell.
 - **Decision Model** on or off: in the lobby, or at any point in the game from
   the top bar. While it's off, the LLM decides alone. A switch during judging
   applies to every plan that hasn't finished yet.
 6. Points: a survival is worth 100 plus 10 × cleverness. A death scores 0.
+
+## Artist agent
+
+After judging, an AI agent draws deaths as cartoons. It's there to show what
+an agent is: a model that works with tools in a loop, checks its own work and
+fixes it. The projector shows every tool call as it happens.
+
+- **Artist** (lobby): **Off**, **Death of the Round** (default) or **Every
+  death**. Death of the Round is the cleverest death of the round. Ties go to
+  the plan with the lower chance. Every death draws them all, in reveal order,
+  and still marks one as the Death of the Round.
+- **Artist model** (lobby): Claude Haiku 5.5, Sonnet 5.5 (default) or Opus 5.5.
+  The lobby is the only place that names the model. Other screens say
+  "Artist agent".
+
+The agent gets the scenario, the plan and the death ending, and it has five tools:
+
+| Tool | What it does |
+| --- | --- |
+| `add_shape(layer, svg)` | Adds a named layer of SVG shapes on top of the canvas |
+| `update_shape(layer, svg)` | Replaces a layer and keeps its place in the stack |
+| `remove_shape(layer)` | Removes a layer |
+| `look()` | Renders the canvas and shows it to the agent as an image, up to 3 times |
+| `finish(title)` | Ends the drawing with a title. It is refused until the agent has looked once. |
+
+Before each call, the agent writes one short sentence about what it's doing.
+The log shows that sentence, the call with its arguments and the result.
+Rejected calls stay in the log, such as a bad layer id or SVG that's too long.
+The agent sees them as errors and has to work around them.
+
+**How `look` works.** The server asks every open host screen to rasterize the
+SVG, and the first image to come back goes to the model. That keeps image
+rendering off the Worker, which has a tight CPU budget on the Free plan. **So a
+host screen must be open while the artist draws.** Without one, `look` fails
+and the agent finishes without seeing its work.
+
+**Where drawings show up.**
+- The projector shows the Death of the Round beside the scoreboard. In Every
+  death mode, each player's drawing replaces the reasoning trace once their
+  death is revealed.
+- A drawing that finished early replays step by step. The audience still sees
+  it built, and the host can skip to the end.
+- Phones show the player's own drawing after their verdict, and the Death of
+  the Round at the scores.
+
+**Limits and safety.**
+- A drawing makes at most 20 API calls and 16 tool calls, and gets 5 minutes.
+  Two draw at once, which keeps each run of the room under the Workers Free
+  plan's 50 outgoing requests.
+- Fragments are sanitized on the server: no scripts, links, images,
+  `foreignObject` or external `url()`. Screens show drawings only through
+  `<img>`, which never runs code.
+- Each drawing is stored under its own key, outside the room value, so a room
+  full of drawings stays under the 2 MB value limit.
+
+The artist uses `ART_API_KEY` if it's set. Otherwise it uses the narrator's
+Claude key, then the judge's. With no key, a scripted mock artist draws
+instead, so `npm run dev:offline` shows the whole flow. The code is in
+`worker/ai/artist.ts` (the agent loop), `shared/art.ts` (the canvas model both
+sides replay), `worker/room.ts` (queueing and the render relay) and
+`src/components/ArtPanel.tsx`.
 
 ## Architecture
 
@@ -108,7 +180,11 @@ Decision Model is **Clef Flash**, Cloudflare's decision model on Workers AI.
 - **Decision model.** Clef reads the scenario and plan and answers four typed
   questions in one call: would the plan get the player out alive (a probability),
   how clever is it (1 to 5), and the main reason a player with this plan would
-  survive or die. The reason that matches the final verdict is shown. Clef runs
+  survive or die. The reason that matches the final verdict is shown. Clef's
+  yes/no probability runs extreme, so it is pulled toward the middle before it
+  counts: `chance' = 0.5 + (chance - 0.5) × JUDGE_SPREAD`. The rescaled number is
+  the Decision Model's call on the screens. Only real Clef answers are rescaled,
+  not the stand-in heuristic or an LLM used as the judge. Clef runs
   through the Worker's `AI` binding, so it needs no API key. The larger
   `@cf/cloudflare/clef` also works, at about 6× the Workers AI cost.
 - **Weights.** `JUDGE_WEIGHT` sets how much the decision model counts (0.2 by
@@ -128,6 +204,7 @@ keys as secrets.
 | `NARRATOR_REASONING` | `high` (native thinking, effort chosen by the host), `tags` (asks the model to think in `<think>` tags) or `off` |
 | `NARRATOR_MAX_TOKENS` | Output cap, including thinking. 32000 in `wrangler.jsonc`. |
 | `JUDGE_WEIGHT` | How much the decision model's call counts, 0 to 1. 0.2 in `wrangler.jsonc`. |
+| `JUDGE_SPREAD` | How much of Clef's distance from 50% is kept, 0 to 1 (default 0.6, set in `wrangler.jsonc`). 1 leaves Clef's answer as it is, 0 makes it always 50%. |
 | `AI_TIMEOUT_SECONDS` | Timeout for each model call. 90 in `wrangler.jsonc`. |
 | `AI_CONCURRENCY` | Plans judged at once in a room, 1 to 20. 12 in `wrangler.jsonc`. Lower it if your Claude API tier rate-limits you. |
 | `AI_PLANS_PER_RUN` | Plans started per run of the room. A plan can make up to 6 requests with retries, so 8 keeps a run under the Workers Free plan's 50. Raise it on Workers Paid. |
