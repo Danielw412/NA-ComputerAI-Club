@@ -1,5 +1,6 @@
 import { type FormEvent, useEffect, useMemo, useRef, useState } from 'react'
-import { formatCode, LIMITS, type RoomView } from '../../shared/protocol.ts'
+import { type ArtView, formatCode, LIMITS, type RoomView } from '../../shared/protocol.ts'
+import { ArtPanel } from '../components/ArtPanel.tsx'
 import { rankPlayers } from '../components/Standings.tsx'
 import {
   DecisionChip,
@@ -77,10 +78,10 @@ function Phase({ room, seat, connection }: { room: RoomView; seat: Seat; connect
     case 'judging':
       return <Judging key={key} room={room} seat={seat} />
     case 'reveal':
-      return <Reveal key={key} room={room} seat={seat} />
+      return <Reveal key={key} room={room} seat={seat} arts={connection.arts} />
     case 'scores':
     case 'final':
-      return <Scores key={key} room={room} seat={seat} />
+      return <Scores key={key} room={room} seat={seat} arts={connection.arts} />
   }
 }
 
@@ -268,7 +269,7 @@ function Judging({ room, seat }: { room: RoomView; seat: Seat }) {
   )
 }
 
-function Reveal({ room, seat }: { room: RoomView; seat: Seat }) {
+function Reveal({ room, seat, arts }: { room: RoomView; seat: Seat; arts: Record<string, ArtView> }) {
   const outcome = room.outcomes[seat.playerId]
   const round = room.round!
   const mine = outcome?.survived !== null && outcome?.survived !== undefined
@@ -280,6 +281,9 @@ function Reveal({ room, seat }: { room: RoomView; seat: Seat }) {
         <Verdict outcome={outcome} />
         <p className="story">{outcome.story}</p>
         <VerdictReason outcome={outcome} threshold={room.settings.threshold} />
+        {outcome.survived === false && arts[seat.playerId] && (
+          <ArtPanel key={arts[seat.playerId].roundId} art={arts[seat.playerId]} compact />
+        )}
       </div>
     )
   }
@@ -304,12 +308,15 @@ function Reveal({ room, seat }: { room: RoomView; seat: Seat }) {
   )
 }
 
-function Scores({ room, seat }: { room: RoomView; seat: Seat }) {
+function Scores({ room, seat, arts }: { room: RoomView; seat: Seat; arts: Record<string, ArtView> }) {
   const ranked = rankPlayers(room.players, room.outcomes)
   const me = ranked.find((p) => p.id === seat.playerId)
   const outcome = room.outcomes[seat.playerId]
   const final = room.phase === 'final'
   if (!me) return null
+  const featured = Object.values(arts).find((a) => a.featured)
+  const own = arts[seat.playerId]
+  const featuredName = featured && featured.id !== seat.playerId ? room.players.find((p) => p.id === featured.id)?.name : undefined
 
   return (
     <div className="phone-body">
@@ -326,6 +333,22 @@ function Scores({ room, seat }: { room: RoomView; seat: Seat }) {
         <div className="stack enter enter-late">
           {outcome.plan ? <blockquote className="plan-quote">{outcome.plan}</blockquote> : null}
           <p>{outcome.story}</p>
+        </div>
+      )}
+
+      {featured && (
+        <div className="stack enter enter-late">
+          <h2 className="display title-m">
+            {featured.id === seat.playerId ? 'Your death was the Death of the Round.' : 'Death of the Round'}
+            {featuredName && <span className="quiet">: {featuredName}</span>}
+          </h2>
+          <ArtPanel key={`${featured.roundId}:${featured.id}`} art={featured} compact />
+        </div>
+      )}
+      {own && own !== featured && (
+        <div className="stack enter enter-late">
+          <h2 className="display title-m">Your death</h2>
+          <ArtPanel key={`${own.roundId}:${own.id}`} art={own} compact />
         </div>
       )}
 

@@ -53,7 +53,7 @@ export const CLEF_QUESTIONS = {
     type: 'noul',
     instructions:
       PREAMBLE +
-      'Would this plan most likely get the player out of the scenario alive? Judge how specific, workable and well-matched to the danger the plan is, allowing for a little luck.',
+      'Would this plan most likely get the player out of the scenario alive? Judge how specific, workable and well-matched to the danger the plan is, allowing for a little luck. This is a party game: a plan that is funny, creative or inventive should get a noticeably higher chance than a dull plan with the same real-world odds, and committed absurdity can survive. Lazy plans ("run", "idk", one or two words) still get a low chance.',
     criteria: {
       true: 'The plan would most likely get the player out alive.',
       false: 'The plan would most likely fail, and the player would die.',
@@ -66,8 +66,8 @@ export const CLEF_QUESTIONS = {
       'Lazy or hopeless: no real plan, or one that cannot work.',
       'Weak: vague, or ignores the main danger.',
       'Reasonable: a sensible idea with gaps.',
-      'Clever: specific and resourceful, and handles the main danger.',
-      'Brilliant: inventive, precise and very likely to work.',
+      'Clever: specific and resourceful, or funny and inventive, and handles the main danger.',
+      'Brilliant: inventive, precise or hilariously committed, and very likely to work.',
     ],
   },
   why_survived: {

@@ -49,6 +49,9 @@
     "JUDGE_MODEL": "@cf/cloudflare/clef-flash",
     // How much the judge's survival call counts, 0 to 1. The narrator's counts for the rest.
     "JUDGE_WEIGHT": "0.2",
+    // Clef's yes/no probability runs extreme. Its distance from 50% is multiplied by this, 0 to 1
+    // (1 keeps Clef's answer as is). Only real Clef answers are rescaled.
+    "JUDGE_SPREAD": "0.6",
     "JUDGE_BASE_URL": "",
     "AI_TIMEOUT_SECONDS": "90",
     // Plans judged at once, 1 to 20. Lower it if the Claude API answers 429 (rate limited) for your tier.

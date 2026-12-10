@@ -1182,3 +1182,232 @@ button {
     scroll-behavior: auto !important;
   }
 }
+
+/* ------------------------------------------------------------ luck roll */
+
+.roll {
+  margin-bottom: 6px;
+  font-family: var(--font-display);
+  font-size: 1.35em;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.roll-number {
+  font-variant-numeric: tabular-nums;
+}
+
+/* ------------------------------------------------------------ artist agent */
+
+.art {
+  display: grid;
+  grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+  gap: clamp(16px, 2vw, 32px);
+  align-items: stretch;
+  min-width: 0;
+}
+
+.art-stacked,
+.art-compact {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.art-canvas {
+  display: grid;
+  gap: 12px;
+  align-content: start;
+}
+
+.art-frame {
+  --cut: clamp(18px, 2vw, 36px);
+  aspect-ratio: 8 / 5;
+  background: var(--wash);
+  clip-path: polygon(var(--cut) 0, 100% 0, 100% 100%, 0 100%, 0 var(--cut));
+  display: grid;
+  place-items: center;
+}
+
+.art-img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+
+.art-wait {
+  padding: 16px;
+  text-align: center;
+  color: var(--steel);
+  font-size: clamp(15px, 1.15vw, 20px);
+}
+
+.art-title {
+  font-size: clamp(22px, 2.2vw, 40px);
+  text-wrap: balance;
+}
+
+.art-side {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  gap: 10px;
+  min-height: 0;
+}
+
+.art-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+}
+
+.art-name {
+  font-size: clamp(18px, 1.5vw, 26px);
+}
+
+.art-skip {
+  margin-left: auto;
+}
+
+.art-log-wrap {
+  position: relative;
+  min-height: 0;
+}
+
+.art-log {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  align-content: start;
+  gap: 14px;
+  padding-right: 6px;
+  font-family: var(--font-trace);
+  font-size: clamp(12px, 0.95vw, 16px);
+  line-height: 1.5;
+  color: var(--steel);
+}
+
+.art-stacked .art-log-wrap,
+.art-compact .art-log-wrap {
+  min-height: 0;
+}
+
+.art-stacked .art-log,
+.art-compact .art-log {
+  position: static;
+  max-height: clamp(180px, 30vh, 320px);
+}
+
+.art-entry {
+  display: grid;
+  gap: 4px;
+  padding-left: 10px;
+  border-left: 3px solid var(--rule);
+  animation: word-in 260ms var(--ease-out) both;
+}
+
+.art-entry-look {
+  border-left-color: var(--gold);
+}
+
+.art-entry-error {
+  border-left-color: var(--ink);
+}
+
+.art-entry-note {
+  margin: 0;
+  color: var(--steel);
+  font-family: var(--font-trace);
+}
+
+.art-call {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+
+.art-n {
+  flex: none;
+  color: var(--steel);
+}
+
+.art-tag {
+  flex: none;
+  padding: 0 6px;
+  background: var(--gold);
+  color: var(--ink);
+  font-weight: 600;
+  text-transform: uppercase;
+  font-size: 0.85em;
+}
+
+.art-code {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  color: var(--ink);
+}
+
+.art-result {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.art-result-text {
+  margin: 0;
+  min-width: 0;
+}
+
+.art-entry-error .art-result-text {
+  color: var(--ink);
+}
+
+.art-entry-error .art-result-text strong {
+  background: var(--ink);
+  color: var(--paper);
+  padding: 0 6px;
+  font-weight: 600;
+}
+
+.art-thumb {
+  flex: none;
+  width: clamp(72px, 7vw, 120px);
+  aspect-ratio: 8 / 5;
+  object-fit: contain;
+  background: var(--wash);
+  border: 1px solid var(--rule);
+}
+
+.host-main-art {
+  grid-template-columns: minmax(0, 1fr) minmax(340px, 44%);
+}
+
+.scores-art {
+  display: grid;
+  grid-template-columns: minmax(0, 5fr) minmax(0, 6fr);
+  gap: clamp(24px, 3vw, 56px);
+  align-items: start;
+}
+
+@media (max-width: 1100px) {
+  .scores-art {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 860px) {
+  .host-main-art {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 760px) {
+  .art {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .art-log {
+    position: static;
+    max-height: 300px;
+  }
+}

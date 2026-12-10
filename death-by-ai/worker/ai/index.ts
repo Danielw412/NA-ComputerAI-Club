@@ -81,6 +81,7 @@ const DEFAULT_JUDGE_MAX_TOKENS = 4000
 const DEFAULT_TIMEOUT_SECONDS = 45
 const DEFAULT_MOCK_DELAY_MS = 45
 const DEFAULT_JUDGE_WEIGHT = 0.25
+const DEFAULT_JUDGE_SPREAD = 0.6
 
 type Role = 'narrator' | 'judge'
 
@@ -134,6 +135,20 @@ export function decisionWeights(env: AiEnv): Weights {
   return { narrator: 1 - judgeWeight, judge: judgeWeight }
 }
 
+/**
+ * How much of Clef's distance from 50% is kept: JUDGE_SPREAD (default 0.6, clamped to 0-1).
+ * Clef's yes/no probability runs extreme, so real Clef answers are pulled toward the middle.
+ */
+export function judgeSpread(env: AiEnv): number {
+  const raw = Number.parseFloat(env.JUDGE_SPREAD ?? '')
+  return Number.isFinite(raw) ? Math.min(1, Math.max(0, raw)) : DEFAULT_JUDGE_SPREAD
+}
+
+/** chance' = 0.5 + (chance - 0.5) x spread. */
+export function rescaleChance(chance: number, spread: number): number {
+  return 0.5 + (chance - 0.5) * spread
+}
+
 /** Short reasons used when only the narrator's decision counts (the judge was a stand-in). */
 const NARRATOR_ONLY_REASONS = {
   survived: 'The LLM judged the plan good enough to get out alive.',
@@ -147,12 +162,18 @@ const NARRATOR_ONLY_REASONS = {
  * chance reaches `threshold` (0.5 unless the host changed it); cleverness is
  * the rounded weighted average. The story and reason are the ones written for
  * the outcome that happened.
+ *
+ * With a luck `roll` (a finite number in [0, 1), drawn by the room when the
+ * host turns Luck on) the player survives when `roll < raw`, and the stored
+ * chance is the plain weighted chance, not clamped to either side of the line
+ * (the threshold is ignored). Without a roll nothing changes.
  */
 export function combine(
   narration: NarrationResult,
   judgeResult: JudgeResult | null,
   weights: Weights,
   threshold = 0.5,
+  roll?: number,
 ): FinalVerdict {
   const line = Math.min(1, Math.max(0, finiteOr(threshold, 0.5)))
   if (!judgeResult) {
@@ -178,10 +199,15 @@ export function combine(
   const unit = (x: number) => Math.min(1, Math.max(0, finiteOr(x, 0)))
   const clever = (x: number) => clampInt(finiteOr(x, 1), 1, 5)
   const raw = wn * unit(narration.chance) + wj * unit(judgeResult.chance)
+  const rolled = typeof roll === 'number' && Number.isFinite(roll) && roll >= 0 && roll < 1
   // The tolerance only absorbs float error (0.75 × 0.5 + 0.25 × 0.5 must survive); 0.4999996 does not.
-  const survived = raw >= line - 1e-12
+  const survived = rolled ? roll < raw : raw >= line - 1e-12
   // Stored tidy, but never on the wrong side of the line it was judged by.
-  const chance = survived ? Math.max(line, round6(raw)) : Math.min(Math.max(0, line - 1e-6), round6(raw))
+  const chance = rolled
+    ? round6(raw)
+    : survived
+      ? Math.max(line, round6(raw))
+      : Math.min(Math.max(0, line - 1e-6), round6(raw))
   const cleverness = clampInt(wn * clever(narration.cleverness) + wj * clever(judgeResult.cleverness), 1, 5)
   const outcome = survived ? 'survived' : 'died'
   const reasons = judgeResult.fallback && !narration.fallback ? NARRATOR_ONLY_REASONS : judgeResult.reasons
@@ -285,7 +311,8 @@ export async function judge(env: AiEnv, input: PlanInput, signal?: AbortSignal):
       const { signal: call, dispose } = callSignal(signal, callTimeoutMs(env))
       try {
         const judgement = await judgeClef(env.AI, cfg.model, input, call)
-        return { ...judgement, model: cfg.label, fallback: false }
+        const chance = rescaleChance(judgement.chance, judgeSpread(env))
+        return { ...judgement, chance, model: cfg.label, fallback: false }
       } catch (error) {
         rethrowIfAborted(signal, error)
       } finally {

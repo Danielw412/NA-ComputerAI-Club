@@ -1,7 +1,7 @@
 import { useMemo } from 'react'
 import { encode } from 'uqr'
 import type { DecisionView, Fate, OutcomeView, Stage } from '../../shared/protocol.ts'
-import { useNow, useStickToBottom } from '../lib/hooks.ts'
+import { useCountUp, useNow, useStickToBottom } from '../lib/hooks.ts'
 
 /** The NA Computer & AI Club mark, drawn on its own 6×6 grid. */
 export function Logo({ size = 40, title = 'NA Computer & AI Club' }: { size?: number; title?: string }) {
@@ -139,6 +139,23 @@ function overallPercent(chance: number, survived: boolean | null, line: number):
   return `${rounded}%`
 }
 
+/** The luck roll against the chance it needed, e.g. "Rolled 37 · needed under 61". The number spins up once. */
+function RollLine({ roll, chance, survived }: { roll: number; chance: number; survived: boolean | null }) {
+  const r = Math.min(1, Math.max(0, roll)) * 100
+  const c = Math.min(1, Math.max(0, chance)) * 100
+  // Whole numbers unless rounding would make the line contradict the verdict.
+  const whole = survived === null || (Math.floor(r) < Math.round(c)) === survived
+  const scale = whole ? 1 : 10
+  const spun = useCountUp(Math.floor(r * scale), 0, 1100)
+  const rolled = whole ? String(spun) : (spun / scale).toFixed(1)
+  const needed = whole ? String(Math.round(c)) : c.toFixed(1)
+  return (
+    <p className="roll">
+      Rolled <span className="roll-number">{rolled}</span> · needed under <span className="roll-number">{needed}</span>
+    </p>
+  )
+}
+
 /** The verdict's one-line reason, and how each model called it. `threshold` is the survive line, in percent. */
 export function VerdictReason({ outcome, threshold = 50 }: { outcome: OutcomeView; threshold?: number }) {
   // The breakdown appears only for a real combined verdict, not one the host forced by skipping.
@@ -153,14 +170,16 @@ export function VerdictReason({ outcome, threshold = 50 }: { outcome: OutcomeVie
         .filter(([, d]) => d && percent(d.chance) !== null)
         .map(([role, d]) => `${role} ${percent(d!.chance)}%${d!.fallback ? ' (stand-in)' : ''}`)
     : []
-  if (!outcome.verdictReason && calls.length === 0) return null
+  const rolled = outcome.roll !== null && outcome.roll !== undefined && combined
+  if (!outcome.verdictReason && calls.length === 0 && !rolled) return null
   return (
     <div className="reason enter">
+      {rolled && <RollLine roll={outcome.roll as number} chance={outcome.chance as number} survived={outcome.survived} />}
       {outcome.verdictReason && <p>{outcome.verdictReason}</p>}
       {calls.length > 0 && (
         <p className="reason-meta">
-          {calls.join(' · ')} · {overallPercent(outcome.chance as number, outcome.survived, threshold)} overall
-          {threshold !== 50 && `, ${threshold}% to survive`}
+          {calls.join(' · ')} · {rolled ? `${percent(outcome.chance)}%` : overallPercent(outcome.chance as number, outcome.survived, threshold)} overall
+          {!rolled && threshold !== 50 && `, ${threshold}% to survive`}
         </p>
       )}
     </div>

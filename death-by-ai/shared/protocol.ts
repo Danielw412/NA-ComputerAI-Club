@@ -12,7 +12,21 @@ export const LIMITS = {
   efforts: ['high', 'xhigh'] as const,
   /** The combined survival chance (percent) a player needs to survive. */
   thresholds: [30, 40, 50, 60, 70] as const,
+  /** Which deaths the artist agent draws. */
+  artModes: ['off', 'featured', 'every'] as const,
 }
+
+/** The models the host can pick for the artist agent. All run through the Claude API. */
+export const ART_MODELS = [
+  { id: 'claude-haiku-5-5', label: 'Claude Haiku 5.5' },
+  { id: 'claude-sonnet-5-5', label: 'Claude Sonnet 5.5' },
+  { id: 'claude-opus-5-5', label: 'Claude Opus 5.5' },
+] as const
+export type ArtModel = (typeof ART_MODELS)[number]['id']
+export const DEFAULT_ART_MODEL: ArtModel = 'claude-sonnet-5-5'
+
+/** off: no drawings. featured: one "Death of the Round" per round. every: every death is drawn. */
+export type ArtMode = (typeof LIMITS.artModes)[number]
 
 /** How hard the narrator thinks. The host picks it per game when the narrator supports it. */
 export type Effort = (typeof LIMITS.efforts)[number]
@@ -29,6 +43,10 @@ export interface Settings {
   threshold: number
   /** The decision model votes. The host can switch it off and on at any point in the game. */
   decisionModel: boolean
+  /** Luck roll: a player survives when a random roll lands under their chance, instead of when the chance reaches the line. */
+  luck: boolean
+  art: ArtMode
+  artModel: ArtModel
   /**
    * Scenarios the host picked, played from round 1 in this order. Rounds past
    * the end of the list draw at random. Sent only to hosts.
@@ -82,6 +100,8 @@ export interface OutcomeView {
   judgeDecision: DecisionView | null
   /** The weighted chance (0 to 1) the verdict came from. Hidden from players until revealed. */
   chance: number | null
+  /** The luck roll (0 to 1) when luck was on: survived when roll < chance. Hidden from players until revealed. */
+  roll: number | null
   points: number | null
   narrator: string
   judge: string
@@ -134,6 +154,12 @@ export type ServerMessage =
   | { t: 'reset'; id: string }
   | { t: 'stage'; id: string; stage: Stage }
   | { t: 'error'; message: string }
+  /** A drawing's full state: sent on connect, when it is queued, and when it finishes. */
+  | { t: 'art'; art: ArtView }
+  /** One more tool call in a drawing that is in progress. */
+  | { t: 'artStep'; id: string; roundId: string; step: ArtStep }
+  /** Hosts only: rasterize this SVG and answer with a `rendered` message, so the artist can look at its work. */
+  | { t: 'render'; req: string; svg: string }
   /** The socket is being closed for good (kicked, room closed). */
   | { t: 'bye'; reason: 'kicked' | 'closed' | 'expired' }
 
@@ -159,6 +185,8 @@ export type HostMessage =
   | { t: 'skipScenario' }
   /** Allowed in any phase: plans judged from now on use (or skip) the decision model. */
   | { t: 'decisionModel'; on: boolean }
+  /** Answer to a `render` request. `image` is base64 without a data: prefix, or null with an error when rendering failed. */
+  | { t: 'rendered'; req: string; image: { type: 'image/png' | 'image/jpeg'; data: string } | null; error?: string }
   | { t: 'playAgain' }
   | { t: 'close' }
 
@@ -199,6 +227,44 @@ export function normalizePicks(list: readonly unknown[]): string[] {
     if (out.length === LIMITS.scenarioPicks) break
   }
   return out
+}
+
+// ---------------------------------------------------------------- artist agent
+
+/** The tools the artist agent calls. Each call is one ArtStep, shown live with its arguments. */
+export type ArtTool = 'add_shape' | 'update_shape' | 'remove_shape' | 'look' | 'finish'
+
+export interface ArtStep {
+  /** 1-based position in the drawing. */
+  n: number
+  tool: ArtTool
+  /** What the agent said just before this call (its plain text), trimmed. May be empty. */
+  note: string
+  /** add_shape / update_shape / remove_shape: the layer id. */
+  layer?: string
+  /** add_shape / update_shape: the SVG fragment (sanitized). */
+  svg?: string
+  /** finish: the drawing's title. */
+  title?: string
+  /** What the tool returned to the agent, in words (for look: what happened, not the image). */
+  result: string
+  /** The call was rejected (bad id, bad SVG) and did not change the canvas. */
+  error?: boolean
+}
+
+export type ArtStatus = 'queued' | 'drawing' | 'done' | 'failed'
+
+export interface ArtView {
+  /** The player whose death is drawn. */
+  id: string
+  roundId: string
+  status: ArtStatus
+  /** Display name of the model drawing it. */
+  model: string
+  /** True for the round's featured "Death of the Round". */
+  featured: boolean
+  title: string
+  steps: ArtStep[]
 }
 
 export function pointsFor(survived: boolean, cleverness: number): number {

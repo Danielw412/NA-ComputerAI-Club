@@ -44,6 +44,8 @@ export interface AiEnv {
   JUDGE_MAX_TOKENS?: string
   /** The judge's share of the combined decision, 0 to 1 (default "0.25"); the narrator gets the rest. */
   JUDGE_WEIGHT?: string
+  /** How much of Clef's distance from 50% is kept, 0 to 1 (default "0.6"). Only real Clef answers are rescaled. */
+  JUDGE_SPREAD?: string
 
   /** Per-call timeout in seconds. */
   AI_TIMEOUT_SECONDS?: string
@@ -106,7 +108,12 @@ export interface Weights {
 /** The combined verdict the room shows. */
 export interface FinalVerdict {
   survived: boolean
-  /** Combined chance, 0 to 1; survived when it is at least 0.5. */
+  /**
+   * Combined chance, 0 to 1. Without a luck roll, survived when it reaches the
+   * survive line (clamped to the side of the line it was judged on). With a
+   * roll, it is the plain weighted chance and the player survived when the
+   * roll came in under it.
+   */
   chance: number
   /** Integer 1–5. */
   cleverness: number
